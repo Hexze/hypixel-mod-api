@@ -2,7 +2,7 @@ plugin = {
     name = "hypixel-mod-api",
     displayName = "Hypixel Mod API",
     prefix = "§bዞ",
-    version = "1.0.1",
+    version = "1.0.2",
     description = "Events and functions for other plugins to integrate with the Hypixel Mod API",
 }
 
@@ -22,28 +22,20 @@ local packageRanks = { [1] = "NONE", [2] = "VIP", [3] = "VIP+", [4] = "MVP", [5]
 local monthlyRanks = { [1] = "NONE", [2] = "MVP++" }
 
 local LOCATION_EVENT = "hyevent:location"
-local LOCATION_EVENT_VERSION = 1
+-- Every event Hypixel offers, so our subscription covers whatever the client's mods want too.
+local EVENTS = { [LOCATION_EVENT] = 1 }
 local REGISTER_CHANNEL = "hypixel:register"
 local REGISTER_PACKET_VERSION = 1
--- The client's mods get this long after Hypixel's hello to register before we do.
-local REGISTER_GRACE_MS = 2000
 local RATE_LIMITED = 3
 -- Hypixel answers one request of a kind every few seconds and refuses the rest (measured:
 -- refused 2 s apart, answered 4 s apart).
 local REQUEST_GAP_MS = 5000
--- Location events follow a world change within a moment; past this, ask instead.
-local LOCATION_WAIT_MS = 1500
 
 -- Session state
 
 local state = {
     environment = nil,
     location = {},
-    locatedAt = nil,
-    changedAt = nil,
-    -- What the client's mods last registered for, and whether this connection is registered.
-    clientEvents = {},
-    registered = false,
 }
 
 -- The client's own mods ask Hypixel too, and every answer reaches us whoever asked, so a recent
@@ -98,86 +90,46 @@ end
 
 -- Mod API packets
 
-local function requestLocation()
+-- Registration. Hypixel keeps one event subscription per connection, and each register replaces
+-- the last, so a mod's register that leaves out any event is followed by ours again.
+
+local function register()
     local writer = starfish.encoding.writer()
-    writer:varint(1)
-    starfish.server.sendPluginMessage("hypixel:location", writer:build())
+    local count = 0
+    for _ in pairs(EVENTS) do
+        count = count + 1
+    end
+    writer:varint(REGISTER_PACKET_VERSION)
+    writer:varint(count)
+    for event, version in pairs(EVENTS) do
+        writer:string(event)
+        writer:varint(version)
+    end
+    starfish.server.sendPluginMessage(REGISTER_CHANNEL, writer:build())
 end
 
--- Registration. Hypixel keeps one event registration per connection and each register replaces
--- the last, so a register of our own would drop every event the client's mods asked for. Ours
--- rides along in the client's register instead, and we only register by ourselves when no mod
--- does - and then for the mods' last events too.
-
-local function readEvents(payload)
-    local ok, events = pcall(function()
+local function subscribesToEvery(payload)
+    local ok, every = pcall(function()
         local reader = starfish.encoding.reader(payload)
         reader:varint()
         local events = {}
         for _ = 1, reader:varint() do
             events[reader:string()] = reader:varint()
         end
-        return events
-    end)
-    return ok and events or nil
-end
-
-local function registerPayload(events)
-    local writer = starfish.encoding.writer()
-    local count = 0
-    for _ in pairs(events) do
-        count = count + 1
-    end
-    writer:varint(REGISTER_PACKET_VERSION)
-    writer:varint(count)
-    for event, version in pairs(events) do
-        writer:string(event)
-        writer:varint(version)
-    end
-    return writer:build()
-end
-
-local function withOurs(events)
-    local all = {}
-    for event, version in pairs(events) do
-        all[event] = version
-    end
-    all[LOCATION_EVENT] = all[LOCATION_EVENT] or LOCATION_EVENT_VERSION
-    return all
-end
-
-local function mergeClientRegister(payload)
-    local events = readEvents(payload)
-    if not events then
-        return nil
-    end
-    state.clientEvents = events
-    state.registered = true
-    if events[LOCATION_EVENT] then
-        return nil
-    end
-    return registerPayload(withOurs(events))
-end
-
-local function registerUnlessClientDid()
-    starfish.timers.delay(REGISTER_GRACE_MS, function()
-        if not state.registered then
-            state.registered = true
-            starfish.server.sendPluginMessage(REGISTER_CHANNEL, registerPayload(withOurs(state.clientEvents)))
+        for event, version in pairs(EVENTS) do
+            if events[event] ~= version then
+                return false
+            end
         end
+        return true
     end)
+    return ok and every
 end
 
--- Asks for the location only when no location event followed a world change; a client that
--- never registered for location events, or a Starfish attached mid-session, still gets one.
-local function expectLocation()
-    local changedAt = starfish.time.monotonic()
-    state.changedAt = changedAt
-    starfish.timers.delay(LOCATION_WAIT_MS, function()
-        if state.changedAt == changedAt and (state.locatedAt or 0) < changedAt then
-            requestLocation()
-        end
-    end)
+local function restoreSubscription(payload)
+    if not subscribesToEvery(payload) then
+        register()
+    end
 end
 
 local function send(channel)
@@ -251,7 +203,6 @@ local function handleLocation(data)
             mode = reader:optionalString(),
             map = reader:optionalString()
         }
-        state.locatedAt = starfish.time.monotonic()
         starfish.events.emit("hypixel:location", {
             success = true,
             location = state.location
@@ -271,27 +222,28 @@ end
 
 -- Event wiring
 
+-- Hypixel sends a join for every server it moves the player to, but its hello only once per
+-- connection.
 starfish.events.on("session:join", function()
-    state.environment = nil
     state.location = {}
-    state.clientEvents = {}
-    state.registered = false
 end)
 
-starfish.events.on("world:respawn", expectLocation)
-starfish.events.on("session:attached", requestLocation)
+starfish.events.on("session:detached", function()
+    state.environment = nil
+    state.location = {}
+end)
+
+starfish.events.on("session:attached", register)
 
 starfish.server.onPluginMessage("hypixel:hello", function(data)
     local reader = starfish.encoding.reader(data)
     local envId = reader:varint()
     state.environment = environments[envId] or "unknown"
     state.location = {}
-    state.registered = false
-    registerUnlessClientDid()
-    expectLocation()
+    register()
 end)
 
-starfish.server.interceptOutgoing(REGISTER_CHANNEL, mergeClientRegister)
+starfish.client.onPluginMessage(REGISTER_CHANNEL, restoreSubscription)
 
 starfish.events.on("server:pluginMessageOutgoing", function(message)
     local request = requests[message.channel]
@@ -302,8 +254,7 @@ starfish.events.on("server:pluginMessageOutgoing", function(message)
     end
 end)
 
-starfish.server.onPluginMessage("hyevent:location", handleLocation)
-starfish.server.onPluginMessage("hypixel:location", handleLocation)
+starfish.server.onPluginMessage(LOCATION_EVENT, handleLocation)
 
 starfish.server.onPluginMessage("hypixel:player_info", function(data)
     local reader, errorCode = readResponse(data)
@@ -422,4 +373,4 @@ end)
 
 -- Startup
 
-requestLocation()
+register()
